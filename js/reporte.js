@@ -116,6 +116,122 @@ function bugsResueltosEnRango(lunes, domingo) {
 }
 
 // ============================================================
+// REACTIVACIONES
+// ============================================================
+// Se identifican por la categoría del ticket o el motivo de escalamiento,
+// NO por la etiqueta de Gmail "Reactivación" (la app la pone a todo hilo escalado).
+
+const MOTIVO_REACTIVACION = 'Reactivación de suscripción';
+
+function esCasoReactivacion(ticket) {
+  return ticket.categoria === 'reactivacion' || ticket.escalamiento?.motivo === MOTIVO_REACTIVACION;
+}
+
+/** Fecha en que se cerró la reactivación: TI la resolvió o el ticket quedó resuelto. null si sigue pendiente. */
+function fechaDeReactivacion(ticket, bugsLog) {
+  const enTI = bugsLog.find(b => b.ticketId === ticket.id && b.estadoTI === 'resuelto_ti' && b.fechaResolucionTI);
+  if (enTI) return enTI.fechaResolucionTI;
+  return ticket.estado === 'resuelto' ? ticket.fechaResolucion : null;
+}
+
+/**
+ * modo 'reactivados': cerrados dentro de la semana (aunque hayan ingresado antes).
+ * modo 'solicitudes': ingresados dentro de la semana, en cualquier estado.
+ */
+function reactivacionesDeSemana(lunes, domingo, modo) {
+  const bugsLog = obtenerBugsLog();
+  return obtenerTickets()
+    .filter(esCasoReactivacion)
+    .map(t => {
+      const reactivado = fechaDeReactivacion(t, bugsLog);
+      return {
+        ticketId: t.id,
+        correo: (t.remitente?.email || '').trim().toLowerCase(),
+        nombre: t.remitente?.nombre || '',
+        fecha: modo === 'reactivados' ? reactivado : t.fechaIngreso,
+        situacion: reactivado ? 'Reactivado' : etiquetaEstado(t.estado)
+      };
+    })
+    .filter(f => f.fecha && new Date(f.fecha) >= lunes && new Date(f.fecha) <= domingo)
+    .sort((a, b) => new Date(a.fecha) - new Date(b.fecha));
+}
+
+function correosUnicos(filas) {
+  return [...new Set(filas.map(f => f.correo).filter(c => c.includes('@')))];
+}
+
+function filasReactivacionSeleccionadas() {
+  const valorSemana = document.getElementById('reporte-semana').value;
+  const { lunes, domingo } = obtenerRangoSemana(valorSemana);
+  const modo = document.getElementById('reporte-react-modo').value;
+  return { valorSemana, modo, filas: reactivacionesDeSemana(lunes, domingo, modo) };
+}
+
+function tablaReactivacionesHtml(filas, modo) {
+  return `
+    <table class="tabla-reporte">
+      <thead><tr><th>Correo</th><th>Nombre</th><th>Ticket</th><th>${modo === 'reactivados' ? 'Cerrado' : 'Ingreso'}</th><th>Situación</th></tr></thead>
+      <tbody>${filas.map(f => `
+        <tr>
+          <td>${f.correo ? escaparHtml(f.correo) : '<em>sin correo</em>'}</td>
+          <td>${escaparHtml(f.nombre)}</td>
+          <td>${escaparHtml(f.ticketId)}</td>
+          <td>${formatearFecha(f.fecha)}</td>
+          <td>${escaparHtml(f.situacion)}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+function renderizarBloqueReactivaciones() {
+  const contenedor = document.getElementById('reporte-reactivaciones');
+  if (!document.getElementById('reporte-semana').value) return;
+  const { filas, modo } = filasReactivacionSeleccionadas();
+
+  if (filas.length === 0) {
+    contenedor.innerHTML = '<p class="texto-secundario">Sin reactivaciones para esta semana.</p>';
+    return;
+  }
+
+  const sinCorreo = filas.filter(f => !f.correo.includes('@')).length;
+  contenedor.innerHTML = `
+    <p><strong>${correosUnicos(filas).length}</strong> correo(s) único(s) en ${filas.length} caso(s).
+      ${sinCorreo ? `<span class="texto-peligro">${sinCorreo} sin correo: complétalo en el detalle del ticket.</span>` : ''}</p>
+    ${tablaReactivacionesHtml(filas, modo)}`;
+}
+
+function copiarCorreosReactivaciones() {
+  const correos = correosUnicos(filasReactivacionSeleccionadas().filas);
+  if (correos.length === 0) {
+    mostrarToast('No hay correos para copiar', 'aviso');
+    return;
+  }
+  navigator.clipboard?.writeText(correos.join('\n'));
+  mostrarToast(`${correos.length} correo(s) copiado(s)`, 'exito');
+}
+
+/** Celda CSV segura: entre comillas y sin que Excel la interprete como fórmula. */
+function celdaCsv(valor) {
+  let texto = String(valor ?? '');
+  if (/^[=+\-@\t\r]/.test(texto)) texto = "'" + texto;
+  return `"${texto.replace(/"/g, '""')}"`;
+}
+
+function descargarCsvReactivaciones() {
+  const { valorSemana, modo, filas } = filasReactivacionSeleccionadas();
+  if (filas.length === 0) {
+    mostrarToast('No hay reactivaciones para exportar', 'aviso');
+    return;
+  }
+  const lineas = [['Correo', 'Nombre', 'Ticket', modo === 'reactivados' ? 'Cerrado' : 'Ingreso', 'Situación'],
+    ...filas.map(f => [f.correo, f.nombre, f.ticketId, formatearFecha(f.fecha), f.situacion])]
+    .map(fila => fila.map(celdaCsv).join(';'));
+  // BOM + ";" para que Excel en español lo abra con columnas y acentos correctos
+  descargarArchivo(`${modo}-reactivacion-${valorSemana}.csv`, '﻿' + lineas.join('\r\n'), 'text/csv;charset=utf-8');
+  mostrarToast('CSV exportado', 'exito');
+}
+
+// ============================================================
 // RENDER PRINCIPAL
 // ============================================================
 
@@ -137,6 +253,7 @@ function renderizarReporte() {
   renderizarBloqueCategoria(ticketsSemana);
   renderizarBloqueEscalamientos(lunes, domingo, ticketsSemana);
   renderizarBloqueBugs(lunes, domingo);
+  renderizarBloqueReactivaciones();
   renderizarBloqueTendencia(ticketsSemana, ticketsSemanaAnterior);
 
   // Restaurar observaciones guardadas para esta semana (si las hay)
@@ -396,6 +513,7 @@ function exportarReporteHTML() {
   const d = obtenerDatosReporteActual();
   const config = obtenerConfig();
   const logo = typeof obtenerLogoEmpresa === 'function' ? obtenerLogoEmpresa() : '';
+  const reactivados = reactivacionesDeSemana(d.lunes, d.domingo, 'reactivados');
 
   const filasTabla = d.ticketsSemana.map(t => `
     <tr>
@@ -448,6 +566,9 @@ function exportarReporteHTML() {
   <table><thead><tr><th>Ticket</th><th>Motivo</th><th>Días sin resolver</th></tr></thead>
   <tbody>${d.activos.map(a => `<tr><td>${a.ticketId}</td><td>${escaparHtml(a.motivo)}</td><td>${diasAbiertoEscalamiento(a)}</td></tr>`).join('') || '<tr><td colspan="3">Sin escalamientos activos</td></tr>'}</tbody></table>
 
+  <h2>Reactivados en la semana</h2>
+  ${reactivados.length ? tablaReactivacionesHtml(reactivados, 'reactivados') : '<p>Sin reactivaciones cerradas esta semana.</p>'}
+
   <h2>Observaciones</h2>
   <p>${escaparHtml(d.observaciones || '(sin observaciones)')}</p>
 
@@ -475,6 +596,9 @@ function inicializarModuloReporte() {
   inputSemana.value = obtenerValorSemanaDeFecha(new Date());
 
   inputSemana.addEventListener('change', renderizarReporte);
+  document.getElementById('reporte-react-modo').addEventListener('change', renderizarBloqueReactivaciones);
+  document.getElementById('btn-copiar-correos-react').addEventListener('click', copiarCorreosReactivaciones);
+  document.getElementById('btn-csv-react').addEventListener('click', descargarCsvReactivaciones);
   document.getElementById('btn-copiar-resumen').addEventListener('click', copiarResumenTexto);
   document.getElementById('btn-exportar-html').addEventListener('click', exportarReporteHTML);
   document.getElementById('btn-exportar-json').addEventListener('click', exportarReporteJSON);
